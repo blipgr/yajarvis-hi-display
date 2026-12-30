@@ -1,0 +1,15 @@
+[package]
+name = "hi-display"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "hi-display"
+path = "src/main.rs"
+
+[dependencies]
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", rev = "39354622904e103f2ba87820be292470f0109ea9", features = ["process"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "io-std", "macros", "sync"] }

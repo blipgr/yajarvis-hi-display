@@ -1,0 +1,51 @@
+{
+  "id": "hi-display",
+  "name": "HI на экране",
+  "version": "1.0.0",
+  "description": "Показывает «HI» на 7-сегментном дисплее часов (Яндекс Станция Лайт 2 / plum) при вызове ассистента.",
+  "author": "blipgr",
+  "homepage": "https://github.com/blipgr/yajarvis-hi-display",
+  "kind": "rust",
+  "api": 1,
+  "main": "hi-display",
+  "category": "system",
+  "icon": "bolt",
+  "min_core": "0.10.0",
+  "provides": ["events"],
+  "permissions": ["events"],
+  "settings": [
+    {
+      "key": "brightness",
+      "label": "Яркость",
+      "type": "range",
+      "min": 20,
+      "max": 255,
+      "step": 10,
+      "default": 120,
+      "hint": "Яркость сегментов дисплея (20–255)"
+    },
+    {
+      "key": "frames",
+      "label": "Длительность (шагов)",
+      "type": "range",
+      "min": 15,
+      "max": 100,
+      "step": 5,
+      "default": 40,
+      "hint": "40 шагов ≈ 2.5–3 секунды"
+    },
+    {
+      "key": "target",
+      "label": "Фильтр по имени/профилю",
+      "type": "text",
+      "default": "",
+      "hint": "Пусто — реагировать на всех ассистентов. Например: Джарвис или Элира"
+    }
+  ],
+  "actions": [
+    {
+      "id": "test",
+      "label": "Показать HI сейчас"
+    }
+  ]
+}
