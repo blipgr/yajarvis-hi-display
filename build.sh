@@ -13,7 +13,7 @@ cat > "$tools/cc" <<'EOF'
 #!/bin/sh
 original=$#
 while [ "$original" -gt 0 ]; do
-    case "$1" in --target=*) ;; *) set -- "$@" "$1" ;; esac
+    case "$1" in --target=*|-mfix-cortex-a53-843419) ;; *) set -- "$@" "$1" ;; esac
     shift
     original=$((original - 1))
 done
