@@ -35,8 +35,6 @@ for arch in ${PLUGIN_ARCHES:-arm64 armv7}; do
         *) echo "Unknown architecture: $arch" >&2; exit 1 ;;
     esac
     env_target=$(printf '%s' "$target" | tr - _)
-    env_target_upper=$(printf '%s' "$env_target" | tr '[:lower:]' '[:upper:]')
-    export "CARGO_TARGET_${env_target_upper}_LINKER=$tools/cc"
     export "CC_$env_target=$tools/cc" "AR_$env_target=$tools/ar"
     cargo build --release --target "$target"
     python3 - "$arch" "target/$target/release/hi-display" "$out/jarvis-plugin-$arch.zip" <<'EOF'
