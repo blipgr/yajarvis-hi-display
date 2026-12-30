@@ -1,6 +1,6 @@
 //! Плагин YaJarvis «HI на экране» для Яндекс Станции Лайт 2 (plum).
-//! Слушает событие активации `wake` напрямую от ядра по JSON-RPC (stdio)
-//! и кратковременно отображает «HI» на 7-сегментном дисплее часов.
+//! Слушает события `wake` и завершения разговора напрямую от ядра по JSON-RPC (stdio)
+//! и отображает настраиваемую цепочку HI -> SAY/ON/AI/GO -> bYE на 7-сегментном дисплее часов.
 
 use jarvis_plugin_sdk::process::rpc::{Peer, Result, PROTOCOL};
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -17,14 +17,16 @@ use std::{
 use tokio::sync::OnceCell;
 
 const LED_ROOT: &str = "/sys/class/leds";
-const H_SEGMENTS: [&str; 5] = ["B", "C", "E", "F", "G"];
-const I_SEGMENTS: [&str; 2] = ["B", "C"];
 const FRAME_DELAY_MS: u64 = 60;
+const SHORT_WORD_FRAMES: u32 = 18; // ~1.1–1.2 с
+const TALK_MAX_FRAMES: u32 = 3000; // страховка ~3 мин
 
 #[derive(Clone, Debug)]
 struct Config {
     brightness: u8,
-    frames: u32,
+    show_hi: bool,
+    talk_word: String,
+    show_bye: bool,
     target: String,
 }
 
@@ -32,7 +34,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             brightness: 120,
-            frames: 40,
+            show_hi: true,
+            talk_word: "SAY".into(),
+            show_bye: true,
             target: String::new(),
         }
     }
@@ -44,10 +48,13 @@ impl Config {
             .as_f64()
             .map(|v| v.round().clamp(20.0, 255.0) as u8)
             .unwrap_or(120);
-        let frames = settings["frames"]
-            .as_f64()
-            .map(|v| v.round().clamp(10.0, 200.0) as u32)
-            .unwrap_or(40);
+        let show_hi = settings["show_hi"].as_bool().unwrap_or(true);
+        let talk_word = settings["talk_word"]
+            .as_str()
+            .unwrap_or("SAY")
+            .trim()
+            .to_string();
+        let show_bye = settings["show_bye"].as_bool().unwrap_or(true);
         let target = settings["target"]
             .as_str()
             .unwrap_or("")
@@ -55,7 +62,9 @@ impl Config {
             .to_lowercase();
         Self {
             brightness,
-            frames,
+            show_hi,
+            talk_word,
+            show_bye,
             target,
         }
     }
@@ -63,8 +72,8 @@ impl Config {
 
 struct State {
     cfg: Mutex<Config>,
-    busy: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    gen: Arc<AtomicU64>,
+    active: Arc<AtomicBool>,
     leds: Vec<PathBuf>,
     supported: bool,
 }
@@ -92,25 +101,30 @@ fn write_brightness(path: &Path, value: u8) {
     let _ = fs::write(path, value.to_string());
 }
 
-fn draw_hi(leds: &[PathBuf], brightness: u8) {
+fn set_seg(digit: u8, seg: char, brightness: u8) {
+    let path = PathBuf::from(LED_ROOT)
+        .join(format!("plum:white:clock{seg}{digit}"))
+        .join("brightness");
+    write_brightness(&path, brightness);
+}
+
+fn draw_word(leds: &[PathBuf], word: &str, brightness: u8) {
     for p in leds {
         write_brightness(p, 0);
     }
-    for seg in H_SEGMENTS {
-        write_brightness(
-            &PathBuf::from(LED_ROOT)
-                .join(format!("plum:white:clock{seg}1"))
-                .join("brightness"),
-            brightness,
-        );
-    }
-    for seg in I_SEGMENTS {
-        write_brightness(
-            &PathBuf::from(LED_ROOT)
-                .join(format!("plum:white:clock{seg}2"))
-                .join("brightness"),
-            brightness,
-        );
+    let pattern: &[(u8, &str)] = match word {
+        "HI" => &[(1, "BCEFG"), (2, "BC")],
+        "SAY" => &[(0, "ACDFG"), (1, "ABCEFG"), (2, "BCDFG")],
+        "ON" => &[(1, "ABCDEF"), (2, "CEG")],
+        "AI" => &[(1, "ABCEFG"), (2, "BC")],
+        "GO" => &[(1, "ACDEFG"), (2, "ABCDEF")],
+        "bYE" => &[(0, "CDEFG"), (1, "BCDFG"), (2, "ADEFG")],
+        _ => &[],
+    };
+    for (digit, segs) in pattern {
+        for ch in segs.chars() {
+            set_seg(*digit, ch, brightness);
+        }
     }
 }
 
@@ -128,6 +142,13 @@ fn matches_target(target: &str, event: &Value) -> bool {
     false
 }
 
+fn is_end_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "conversation_end" | "dialog_end" | "session_end" | "end" | "stop" | "idle"
+    )
+}
+
 impl State {
     fn new(params: &Value) -> Self {
         let leds = discover_clock_leds();
@@ -135,8 +156,8 @@ impl State {
         let cfg = Config::from_settings(&params["settings"]);
         Self {
             cfg: Mutex::new(cfg),
-            busy: Arc::new(AtomicBool::new(false)),
-            stop: Arc::new(AtomicBool::new(false)),
+            gen: Arc::new(AtomicU64::new(0)),
+            active: Arc::new(AtomicBool::new(false)),
             leds,
             supported,
         }
@@ -147,49 +168,122 @@ impl State {
             return "Дисплей plum:white:clock* не найден (поддерживается Лайт 2)".into();
         }
         let cfg = self.cfg.lock().unwrap().clone();
-        let target = if cfg.target.is_empty() {
-            "все".to_string()
+        let mut parts = Vec::new();
+        if cfg.show_hi {
+            parts.push("HI".to_string());
+        }
+        if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
+            parts.push(cfg.talk_word);
+        }
+        if cfg.show_bye {
+            parts.push("bYE".to_string());
+        }
+        let seq = if parts.is_empty() {
+            "выкл".to_string()
         } else {
-            cfg.target
+            parts.join(" → ")
         };
-        format!("HI · яркость {} · {} шагов · {}", cfg.brightness, cfg.frames, target)
+        format!("{seq} · яркость {}", cfg.brightness)
     }
 
-    fn trigger_hi(&self) {
+    fn start_session(&self) {
         if !self.supported {
             return;
         }
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let cfg = self.cfg.lock().unwrap().clone();
+        if !cfg.show_hi && (cfg.talk_word == "none" || cfg.talk_word.is_empty()) {
+            return;
+        }
+        let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active.store(true, Ordering::SeqCst);
+        let gen = self.gen.clone();
+        let active = self.active.clone();
+        let leds = self.leds.clone();
+
+        thread::spawn(move || {
+            if cfg.show_hi {
+                for _ in 0..SHORT_WORD_FRAMES {
+                    if gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    draw_word(&leds, "HI", cfg.brightness);
+                    thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
+                }
+            }
+            if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
+                for _ in 0..TALK_MAX_FRAMES {
+                    if gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    draw_word(&leds, &cfg.talk_word, cfg.brightness);
+                    thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
+                }
+            }
+            if gen.load(Ordering::SeqCst) == my_gen {
+                active.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+
+    fn end_session(&self) {
+        if !self.supported || !self.active.swap(false, Ordering::SeqCst) {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
+        let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if !cfg.show_bye {
+            return;
+        }
+        let gen = self.gen.clone();
         let leds = self.leds.clone();
-        let busy = self.busy.clone();
-        let stop = self.stop.clone();
 
         thread::spawn(move || {
-            // Мгновенно зажигаем HI без предварительного чтения backup из sysfs:
-            // после завершения цикла штатная Алиса (maind) сама возвращает часы.
-            for _ in 0..cfg.frames {
-                if stop.load(Ordering::SeqCst) {
-                    break;
+            for _ in 0..SHORT_WORD_FRAMES {
+                if gen.load(Ordering::SeqCst) != my_gen {
+                    return;
                 }
-                draw_hi(&leds, cfg.brightness);
+                draw_word(&leds, "bYE", cfg.brightness);
                 thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
             }
-            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn run_demo(&self) {
+        if !self.supported {
+            return;
+        }
+        let cfg = self.cfg.lock().unwrap().clone();
+        let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.gen.clone();
+        let leds = self.leds.clone();
+
+        thread::spawn(move || {
+            let mut seq: Vec<&str> = Vec::new();
+            if cfg.show_hi {
+                seq.push("HI");
+            }
+            if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
+                seq.push(cfg.talk_word.as_str());
+            }
+            if cfg.show_bye {
+                seq.push("bYE");
+            }
+            for word in seq {
+                for _ in 0..SHORT_WORD_FRAMES {
+                    if gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    draw_word(&leds, word, cfg.brightness);
+                    thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
+                }
+            }
         });
     }
 
     fn handle_request(&self, method: &str, params: Value) -> Result {
         match method {
             "configure" => {
-                let new_cfg = Config::from_settings(&params["settings"]);
-                *self.cfg.lock().unwrap() = new_cfg;
+                *self.cfg.lock().unwrap() = Config::from_settings(&params["settings"]);
                 Ok(json!({ "status": self.status_text() }))
             }
             "status" => Ok(json!({ "status": self.status_text() })),
@@ -198,8 +292,10 @@ impl State {
                 if kind == "wake" {
                     let target = self.cfg.lock().unwrap().target.clone();
                     if matches_target(&target, &params) {
-                        self.trigger_hi();
+                        self.start_session();
                     }
+                } else if is_end_event(kind) {
+                    self.end_session();
                 }
                 Ok(Value::Null)
             }
@@ -211,8 +307,8 @@ impl State {
                             "message": "Дисплей plum:white:clock* не найден на этой модели."
                         }));
                     }
-                    self.trigger_hi();
-                    return Ok(json!({ "message": "Показал HI на экране." }));
+                    self.run_demo();
+                    return Ok(json!({ "message": "Показал демо на экране." }));
                 }
                 Err(format!("Неизвестное действие: {action}"))
             }
@@ -247,7 +343,7 @@ async fn main() {
                 }
                 let state = plugin.get().ok_or("Плагин ещё не запущен")?;
                 if method == "shutdown" {
-                    state.stop.store(true, Ordering::SeqCst);
+                    state.gen.fetch_add(1, Ordering::SeqCst);
                     return Ok(Value::Null);
                 }
                 state.handle_request(&method, params)
@@ -262,14 +358,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_clamps_bounds() {
+    fn config_clamps_and_parses_toggles() {
         let cfg = Config::from_settings(&json!({
             "brightness": 999,
-            "frames": 1,
+            "show_hi": false,
+            "talk_word": "ON",
+            "show_bye": true,
             "target": "  Элира  "
         }));
         assert_eq!(cfg.brightness, 255);
-        assert_eq!(cfg.frames, 10);
+        assert!(!cfg.show_hi);
+        assert_eq!(cfg.talk_word, "ON");
+        assert!(cfg.show_bye);
         assert_eq!(cfg.target, "элира");
     }
 
@@ -280,5 +380,13 @@ mod tests {
         assert!(matches_target("all", &ev));
         assert!(matches_target("элира", &ev));
         assert!(!matches_target("джарвис", &ev));
+    }
+
+    #[test]
+    fn end_events_detected() {
+        assert!(is_end_event("conversation_end"));
+        assert!(is_end_event("dialog_end"));
+        assert!(is_end_event("idle"));
+        assert!(!is_end_event("wake"));
     }
 }

@@ -1,8 +1,8 @@
 {
   "id": "hi-display",
   "name": "HI на экране",
-  "version": "1.0.0",
-  "description": "Показывает «HI» на 7-сегментном дисплее часов (Яндекс Станция Лайт 2 / plum) при вызове ассистента.",
+  "version": "1.1.0",
+  "description": "Показывает HI → SAY/ON/AI/GO → bYE на 7-сегментном дисплее часов (Яндекс Станция Лайт 2 / plum) во время разговора с ассистентом.",
   "author": "blipgr",
   "homepage": "https://github.com/blipgr/yajarvis-hi-display",
   "kind": "rust",
@@ -25,14 +25,30 @@
       "hint": "Яркость сегментов дисплея (20–255)"
     },
     {
-      "key": "frames",
-      "label": "Длительность (шагов)",
-      "type": "range",
-      "min": 15,
-      "max": 100,
-      "step": 5,
-      "default": 40,
-      "hint": "40 шагов ≈ 2.5–3 секунды"
+      "key": "show_hi",
+      "label": "Показывать HI при вызове",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "talk_word",
+      "label": "Слово во время разговора",
+      "type": "select",
+      "options": ["SAY", "ON", "AI", "GO", "none"],
+      "option_labels": {
+        "SAY": "SAY",
+        "ON": "ON",
+        "AI": "AI",
+        "GO": "GO",
+        "none": "Не показывать"
+      },
+      "default": "SAY"
+    },
+    {
+      "key": "show_bye",
+      "label": "Показывать bYE в конце разговора",
+      "type": "bool",
+      "default": true
     },
     {
       "key": "target",
@@ -45,7 +61,7 @@
   "actions": [
     {
       "id": "test",
-      "label": "Показать HI сейчас"
+      "label": "Показать демо (HI → слово → bYE)"
     }
   ]
 }
