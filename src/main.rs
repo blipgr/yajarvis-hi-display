@@ -1,6 +1,7 @@
 //! Плагин YaJarvis «HI на экране» для Яндекс Станции Лайт 2 (plum).
 //! Слушает события `wake` и завершения разговора напрямую от ядра по JSON-RPC (stdio)
-//! и отображает настраиваемую цепочку HI -> SAY/ON/AI/GO -> bYE на 7-сегментном дисплее часов.
+//! и отображает HI -> SAY/ON/AI/GO -> bYE на 7-сегментном дисплее часов
+//! с опциональной автояркостью по датчику освещённости ltr308als01.
 
 use jarvis_plugin_sdk::process::rpc::{Peer, Result, PROTOCOL};
 use serde_json::{json, Value};
@@ -17,12 +18,14 @@ use std::{
 use tokio::sync::OnceCell;
 
 const LED_ROOT: &str = "/sys/class/leds";
+const ALS_PATH: &str = "/sys/bus/iio/devices/iio:device0/in_intensity_input";
 const FRAME_DELAY_MS: u64 = 60;
 const SHORT_WORD_FRAMES: u32 = 18; // ~1.1–1.2 с
 const TALK_MAX_FRAMES: u32 = 3000; // страховка ~3 мин
 
 #[derive(Clone, Debug)]
 struct Config {
+    auto_brightness: bool,
     brightness: u8,
     show_hi: bool,
     talk_word: String,
@@ -33,6 +36,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auto_brightness: true,
             brightness: 120,
             show_hi: true,
             talk_word: "SAY".into(),
@@ -44,6 +48,7 @@ impl Default for Config {
 
 impl Config {
     fn from_settings(settings: &Value) -> Self {
+        let auto_brightness = settings["auto_brightness"].as_bool().unwrap_or(true);
         let brightness = settings["brightness"]
             .as_f64()
             .map(|v| v.round().clamp(20.0, 255.0) as u8)
@@ -61,12 +66,40 @@ impl Config {
             .trim()
             .to_lowercase();
         Self {
+            auto_brightness,
             brightness,
             show_hi,
             talk_word,
             show_bye,
             target,
         }
+    }
+
+    fn effective_brightness(&self) -> u8 {
+        if !self.auto_brightness {
+            return self.brightness;
+        }
+        let Ok(raw) = fs::read_to_string(ALS_PATH) else {
+            return self.brightness;
+        };
+        let Ok(lux) = raw.trim().parse::<f64>() else {
+            return self.brightness;
+        };
+        brightness_for_lux(lux)
+    }
+}
+
+fn brightness_for_lux(lux: f64) -> u8 {
+    if lux < 3.0 {
+        30
+    } else if lux < 15.0 {
+        65
+    } else if lux < 60.0 {
+        115
+    } else if lux < 200.0 {
+        170
+    } else {
+        230
     }
 }
 
@@ -145,7 +178,7 @@ fn matches_target(target: &str, event: &Value) -> bool {
 fn is_end_event(kind: &str) -> bool {
     matches!(
         kind,
-        "conversation_end" | "dialog_end" | "session_end" | "end" | "stop" | "idle"
+        "conversation_end" | "dialog_end" | "session_end" | "end" | "stop" | "idle" | "bye"
     )
 }
 
@@ -173,7 +206,7 @@ impl State {
             parts.push("HI".to_string());
         }
         if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
-            parts.push(cfg.talk_word);
+            parts.push(cfg.talk_word.clone());
         }
         if cfg.show_bye {
             parts.push("bYE".to_string());
@@ -183,7 +216,12 @@ impl State {
         } else {
             parts.join(" → ")
         };
-        format!("{seq} · яркость {}", cfg.brightness)
+        let br = if cfg.auto_brightness {
+            format!("авто ({})", cfg.effective_brightness())
+        } else {
+            cfg.brightness.to_string()
+        };
+        format!("{seq} · яркость {br}")
     }
 
     fn start_session(&self) {
@@ -194,6 +232,7 @@ impl State {
         if !cfg.show_hi && (cfg.talk_word == "none" || cfg.talk_word.is_empty()) {
             return;
         }
+        let br = cfg.effective_brightness();
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.active.store(true, Ordering::SeqCst);
         let gen = self.gen.clone();
@@ -206,7 +245,7 @@ impl State {
                     if gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    draw_word(&leds, "HI", cfg.brightness);
+                    draw_word(&leds, "HI", br);
                     thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
                 }
             }
@@ -215,7 +254,7 @@ impl State {
                     if gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    draw_word(&leds, &cfg.talk_word, cfg.brightness);
+                    draw_word(&leds, &cfg.talk_word, br);
                     thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
                 }
             }
@@ -230,6 +269,7 @@ impl State {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
+        let br = cfg.effective_brightness();
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         if !cfg.show_bye {
             return;
@@ -242,7 +282,7 @@ impl State {
                 if gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                draw_word(&leds, "bYE", cfg.brightness);
+                draw_word(&leds, "bYE", br);
                 thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
             }
         });
@@ -253,6 +293,7 @@ impl State {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
+        let br = cfg.effective_brightness();
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         let gen = self.gen.clone();
         let leds = self.leds.clone();
@@ -273,7 +314,7 @@ impl State {
                     if gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    draw_word(&leds, word, cfg.brightness);
+                    draw_word(&leds, word, br);
                     thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
                 }
             }
@@ -360,17 +401,28 @@ mod tests {
     #[test]
     fn config_clamps_and_parses_toggles() {
         let cfg = Config::from_settings(&json!({
+            "auto_brightness": false,
             "brightness": 999,
             "show_hi": false,
             "talk_word": "ON",
             "show_bye": true,
             "target": "  Элира  "
         }));
+        assert!(!cfg.auto_brightness);
         assert_eq!(cfg.brightness, 255);
         assert!(!cfg.show_hi);
         assert_eq!(cfg.talk_word, "ON");
         assert!(cfg.show_bye);
         assert_eq!(cfg.target, "элира");
+    }
+
+    #[test]
+    fn lux_curve_scales_smoothly() {
+        assert_eq!(brightness_for_lux(0.8), 30);
+        assert_eq!(brightness_for_lux(8.0), 65);
+        assert_eq!(brightness_for_lux(30.0), 115);
+        assert_eq!(brightness_for_lux(100.0), 170);
+        assert_eq!(brightness_for_lux(500.0), 230);
     }
 
     #[test]
@@ -387,6 +439,7 @@ mod tests {
         assert!(is_end_event("conversation_end"));
         assert!(is_end_event("dialog_end"));
         assert!(is_end_event("idle"));
+        assert!(is_end_event("bye"));
         assert!(!is_end_event("wake"));
     }
 }
