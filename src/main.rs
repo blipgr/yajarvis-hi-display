@@ -22,6 +22,7 @@ const ALS_PATH: &str = "/sys/bus/iio/devices/iio:device0/in_intensity_input";
 const FRAME_DELAY_MS: u64 = 60;
 const SHORT_WORD_FRAMES: u32 = 18; // ~1.1–1.2 с
 const TALK_MAX_FRAMES: u32 = 3000; // страховка ~3 мин
+const BYE_GRACE_MS: u64 = 1500; // пауза перед bYE на случай переключения сессии (например, ChatGPT Dot)
 
 #[derive(Clone, Debug)]
 struct Config {
@@ -182,6 +183,20 @@ fn is_end_event(kind: &str) -> bool {
     )
 }
 
+fn is_resume_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "session_start"
+            | "dialog_start"
+            | "conversation_start"
+            | "speak"
+            | "reply"
+            | "tts"
+            | "tts_start"
+            | "listening"
+    )
+}
+
 impl State {
     fn new(params: &Value) -> Self {
         let leds = discover_clock_leds();
@@ -264,20 +279,66 @@ impl State {
         });
     }
 
+    fn resume_talk(&self) {
+        if !self.supported {
+            return;
+        }
+        let cfg = self.cfg.lock().unwrap().clone();
+        if cfg.talk_word == "none" || cfg.talk_word.is_empty() {
+            return;
+        }
+        let br = cfg.effective_brightness();
+        let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active.store(true, Ordering::SeqCst);
+        let gen = self.gen.clone();
+        let active = self.active.clone();
+        let leds = self.leds.clone();
+
+        thread::spawn(move || {
+            for _ in 0..TALK_MAX_FRAMES {
+                if gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                draw_word(&leds, &cfg.talk_word, br);
+                thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
+            }
+            if gen.load(Ordering::SeqCst) == my_gen {
+                active.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+
     fn end_session(&self) {
-        if !self.supported || !self.active.swap(false, Ordering::SeqCst) {
+        if !self.supported || !self.active.load(Ordering::SeqCst) {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
         let br = cfg.effective_brightness();
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
-        if !cfg.show_bye {
-            return;
-        }
         let gen = self.gen.clone();
+        let active = self.active.clone();
         let leds = self.leds.clone();
 
         thread::spawn(move || {
+            // Ждём 1.5 с: если движок (например, ChatGPT Dot) сразу открыл
+            // вторую сессию для озвучки ответа плагина, bYE отменяется.
+            let steps = (BYE_GRACE_MS / FRAME_DELAY_MS).max(1);
+            for _ in 0..steps {
+                if gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
+                    draw_word(&leds, &cfg.talk_word, br);
+                }
+                thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
+            }
+            if gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            active.store(false, Ordering::SeqCst);
+            if !cfg.show_bye {
+                return;
+            }
             for _ in 0..SHORT_WORD_FRAMES {
                 if gen.load(Ordering::SeqCst) != my_gen {
                     return;
@@ -334,6 +395,10 @@ impl State {
                     let target = self.cfg.lock().unwrap().target.clone();
                     if matches_target(&target, &params) {
                         self.start_session();
+                    }
+                } else if is_resume_event(kind) {
+                    if self.active.load(Ordering::SeqCst) {
+                        self.resume_talk();
                     }
                 } else if is_end_event(kind) {
                     self.end_session();
@@ -441,5 +506,13 @@ mod tests {
         assert!(is_end_event("idle"));
         assert!(is_end_event("bye"));
         assert!(!is_end_event("wake"));
+    }
+
+    #[test]
+    fn resume_events_cancel_bye() {
+        assert!(is_resume_event("session_start"));
+        assert!(is_resume_event("speak"));
+        assert!(is_resume_event("tts_start"));
+        assert!(!is_resume_event("conversation_end"));
     }
 }
