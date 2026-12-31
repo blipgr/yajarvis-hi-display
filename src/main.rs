@@ -24,12 +24,19 @@ const SHORT_WORD_FRAMES: u32 = 18; // ~1.1–1.2 с
 const TALK_MAX_FRAMES: u32 = 3000; // страховка ~3 мин
 const BYE_GRACE_MS: u64 = 1500; // пауза перед bYE на случай переключения сессии (например, ChatGPT Dot)
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProfileWord {
+    profile: String,
+    word: String,
+}
+
 #[derive(Clone, Debug)]
 struct Config {
     auto_brightness: bool,
     brightness: u8,
     show_hi: bool,
     talk_word: String,
+    profile_words: Vec<ProfileWord>,
     show_bye: bool,
     target: String,
 }
@@ -41,6 +48,7 @@ impl Default for Config {
             brightness: 120,
             show_hi: true,
             talk_word: "SAY".into(),
+            profile_words: Vec::new(),
             show_bye: true,
             target: String::new(),
         }
@@ -60,6 +68,21 @@ impl Config {
             .unwrap_or("SAY")
             .trim()
             .to_string();
+        let profile_words = settings["profile_words"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let profile = item["profile"].as_str()?.trim().to_lowercase();
+                        let word = item["word"].as_str()?.trim().to_string();
+                        if profile.is_empty() || word.is_empty() {
+                            return None;
+                        }
+                        Some(ProfileWord { profile, word })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let show_bye = settings["show_bye"].as_bool().unwrap_or(true);
         let target = settings["target"]
             .as_str()
@@ -71,9 +94,24 @@ impl Config {
             brightness,
             show_hi,
             talk_word,
+            profile_words,
             show_bye,
             target,
         }
+    }
+
+    fn word_for_event(&self, event: &Value) -> String {
+        for key in ["profile", "assistant", "name", "wake_word", "word"] {
+            if let Some(s) = event[key].as_str() {
+                let low = s.to_lowercase();
+                for pw in &self.profile_words {
+                    if low.contains(&pw.profile) {
+                        return pw.word.clone();
+                    }
+                }
+            }
+        }
+        self.talk_word.clone()
     }
 
     fn effective_brightness(&self) -> u8 {
@@ -106,6 +144,7 @@ fn brightness_for_lux(lux: f64) -> u8 {
 
 struct State {
     cfg: Mutex<Config>,
+    last_word: Mutex<String>,
     gen: Arc<AtomicU64>,
     active: Arc<AtomicBool>,
     leds: Vec<PathBuf>,
@@ -202,8 +241,10 @@ impl State {
         let leds = discover_clock_leds();
         let supported = !leds.is_empty();
         let cfg = Config::from_settings(&params["settings"]);
+        let last_word = cfg.talk_word.clone();
         Self {
             cfg: Mutex::new(cfg),
+            last_word: Mutex::new(last_word),
             gen: Arc::new(AtomicU64::new(0)),
             active: Arc::new(AtomicBool::new(false)),
             leds,
@@ -239,14 +280,15 @@ impl State {
         format!("{seq} · яркость {br}")
     }
 
-    fn start_session(&self) {
+    fn start_session(&self, talk_word: String) {
         if !self.supported {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
-        if !cfg.show_hi && (cfg.talk_word == "none" || cfg.talk_word.is_empty()) {
+        if !cfg.show_hi && (talk_word == "none" || talk_word.is_empty()) {
             return;
         }
+        *self.last_word.lock().unwrap() = talk_word.clone();
         let br = cfg.effective_brightness();
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.active.store(true, Ordering::SeqCst);
@@ -264,12 +306,12 @@ impl State {
                     thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
                 }
             }
-            if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
+            if talk_word != "none" && !talk_word.is_empty() {
                 for _ in 0..TALK_MAX_FRAMES {
                     if gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    draw_word(&leds, &cfg.talk_word, br);
+                    draw_word(&leds, &talk_word, br);
                     thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
                 }
             }
@@ -284,7 +326,8 @@ impl State {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
-        if cfg.talk_word == "none" || cfg.talk_word.is_empty() {
+        let talk_word = self.last_word.lock().unwrap().clone();
+        if talk_word == "none" || talk_word.is_empty() {
             return;
         }
         let br = cfg.effective_brightness();
@@ -299,7 +342,7 @@ impl State {
                 if gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                draw_word(&leds, &cfg.talk_word, br);
+                draw_word(&leds, &talk_word, br);
                 thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
             }
             if gen.load(Ordering::SeqCst) == my_gen {
@@ -313,6 +356,7 @@ impl State {
             return;
         }
         let cfg = self.cfg.lock().unwrap().clone();
+        let talk_word = self.last_word.lock().unwrap().clone();
         let br = cfg.effective_brightness();
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         let gen = self.gen.clone();
@@ -320,15 +364,13 @@ impl State {
         let leds = self.leds.clone();
 
         thread::spawn(move || {
-            // Ждём 1.5 с: если движок (например, ChatGPT Dot) сразу открыл
-            // вторую сессию для озвучки ответа плагина, bYE отменяется.
             let steps = (BYE_GRACE_MS / FRAME_DELAY_MS).max(1);
             for _ in 0..steps {
                 if gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                if cfg.talk_word != "none" && !cfg.talk_word.is_empty() {
-                    draw_word(&leds, &cfg.talk_word, br);
+                if talk_word != "none" && !talk_word.is_empty() {
+                    draw_word(&leds, &talk_word, br);
                 }
                 thread::sleep(Duration::from_millis(FRAME_DELAY_MS));
             }
@@ -392,9 +434,10 @@ impl State {
             "event" => {
                 let kind = params["type"].as_str().unwrap_or("");
                 if kind == "wake" {
-                    let target = self.cfg.lock().unwrap().target.clone();
-                    if matches_target(&target, &params) {
-                        self.start_session();
+                    let cfg = self.cfg.lock().unwrap().clone();
+                    if matches_target(&cfg.target, &params) {
+                        let word = cfg.word_for_event(&params);
+                        self.start_session(word);
                     }
                 } else if is_resume_event(kind) {
                     if self.active.load(Ordering::SeqCst) {
@@ -514,5 +557,19 @@ mod tests {
         assert!(is_resume_event("speak"));
         assert!(is_resume_event("tts_start"));
         assert!(!is_resume_event("conversation_end"));
+    }
+
+    #[test]
+    fn profile_words_override_default() {
+        let cfg = Config::from_settings(&json!({
+            "talk_word": "GO",
+            "profile_words": [
+                { "profile": "Джарвис", "word": "SAY" },
+                { "profile": "Элира", "word": "AI" }
+            ]
+        }));
+        assert_eq!(cfg.word_for_event(&json!({"profile": "Джарвис"})), "SAY");
+        assert_eq!(cfg.word_for_event(&json!({"profile": "Элира"})), "AI");
+        assert_eq!(cfg.word_for_event(&json!({"profile": "Другой"})), "GO");
     }
 }

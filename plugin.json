@@ -1,8 +1,8 @@
 {
   "id": "hi-display",
   "name": "HI на экране",
-  "version": "1.2.1",
-  "description": "Показывает HI → SAY/ON/AI/GO → bYE на 7-сегментном дисплее часов (Яндекс Станция Лайт 2 / plum) с автояркостью по датчику освещённости.",
+  "version": "1.3.0",
+  "description": "Показывает HI → SAY/AI/ON/GO → bYE на 7-сегментном дисплее часов (Яндекс Станция Лайт 2 / plum) с автояркостью и своим словом для каждого ассистента.",
   "author": "blipgr",
   "homepage": "https://github.com/blipgr/yajarvis-hi-display",
   "kind": "rust",
@@ -40,25 +40,59 @@
     },
     {
       "key": "talk_word",
-      "label": "Слово во время разговора",
+      "label": "Слово во время разговора (по умолчанию)",
       "type": "select",
-      "options": ["SAY", "ON", "AI", "GO", "none"],
+      "options": ["SAY", "AI", "ON", "GO", "none"],
       "option_labels": {
         "SAY": "SAY",
-        "ON": "ON",
         "AI": "AI",
+        "ON": "ON",
         "GO": "GO",
         "none": "Не показывать"
       },
       "default": "SAY",
-      "hint": "Горит всё время, пока диалог открыт и ассистент слушает"
+      "hint": "Горит во время разговора для ассистентов, не указанных в таблице ниже"
+    },
+    {
+      "key": "profile_words",
+      "label": "Своё слово для каждого ассистента",
+      "type": "table",
+      "max_items": 10,
+      "add_label": "Добавить ассистента",
+      "hint": "Например: Джарвис → SAY, Элира → AI. Имя сравнивается без учёта регистра.",
+      "columns": [
+        { "key": "profile", "label": "Ассистент" },
+        { "key": "word", "label": "Слово" }
+      ],
+      "fields": [
+        {
+          "key": "profile",
+          "label": "Имя ассистента",
+          "type": "text",
+          "hint": "Например: Джарвис или Элира"
+        },
+        {
+          "key": "word",
+          "label": "Слово во время разговора",
+          "type": "select",
+          "options": ["SAY", "AI", "ON", "GO", "none"],
+          "option_labels": {
+            "SAY": "SAY",
+            "AI": "AI",
+            "ON": "ON",
+            "GO": "GO",
+            "none": "Не показывать"
+          },
+          "default": "SAY"
+        }
+      ]
     },
     {
       "key": "show_bye",
       "label": "Показывать bYE в конце разговора",
       "type": "bool",
       "default": true,
-      "hint": "Появляется (~1.2 сек), когда разговор завершён (по паузе, «стоп» или окончанию ответа)"
+      "hint": "Появляется (~1.2 сек), когда разговор завершён (с защитой 1.5 с для переключения сессий ChatGPT Dot)"
     },
     {
       "key": "target",
